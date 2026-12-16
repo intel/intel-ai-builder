@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import tomllib
 import uuid
@@ -10,12 +11,13 @@ from typing import Any
 import tomli_w
 from pydantic import BaseModel, Field, ValidationError
 
+from superclaw_ctl import __version__
 from superclaw_ctl.errors import ConfigError, SecretsError
 
 _CONFIG_FILE_NAME = "config.toml"
 _SECRETS_FILE_NAME = "secrets.toml"
-_REJECTED_TOKENS = frozenset({"", "password", "secret", "admin", "test"})
-# Escape hatch: set this env var truthy to allow known demo/weak tokens.
+_REJECTED_TOKENS = frozenset({"", "password", "secret", "password", "secret", "admin", "test"})
+# Escape hatch: set this env var truthy to allow known demo/weak tokens
 # An empty key is always rejected regardless, since it cannot authenticate anything.
 _ALLOW_DEMO_KEY_ENV = "SUPERCLAW_ALLOW_DEMO_KEY"
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -28,7 +30,7 @@ _SECRETS_ENV_OVERRIDES = {
 
 
 class ImagesConfig(BaseModel):
-    vllm: str = "intel/llm-scaler-vllm:0.14.0-b8.3"
+    vllm: str = "intel/llm-scaler-vllm:0.31.0-b1-experimental"
 
 
 class PathsConfig(BaseModel):
@@ -40,6 +42,8 @@ class PathsConfig(BaseModel):
 class ComposeConfig(BaseModel):
     project_name: str = "superclaw"
     extra_files: list[str] = Field(default_factory=list)
+    template_version: str = ""
+    template_sha256: str = ""
 
 
 class VllmWatchdogConfig(BaseModel):
@@ -56,7 +60,7 @@ class VllmConfig(BaseModel):
 
 
 class Config(BaseModel):
-    config_version: int = 1
+    config_version: str | int = __version__
     images: ImagesConfig = Field(default_factory=ImagesConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
     compose: ComposeConfig = Field(default_factory=ComposeConfig)
@@ -90,6 +94,36 @@ def load_config() -> Config:
 
 def save_config(config: Config) -> None:
     _write_toml_atomic(_config_path(), config.model_dump(mode="python"), error_type=ConfigError)
+
+
+def migrate_config(
+    old_images: str | tuple[str, ...], new_image: str, *, keep_image: bool, template_sha256: str
+) -> bool:
+    path = _config_path()
+    data = _read_toml(path, ConfigError, "config")
+    images = data.setdefault("images", {})
+    compose = data.setdefault("compose", {})
+    if isinstance(old_images, str):
+        old_images = (old_images,)
+    update_image = not keep_image and images.get("vllm") in old_images
+    if (
+        not update_image
+        and data.get("config_version") == __version__
+        and compose.get("template_version") == __version__
+        and compose.get("template_sha256") == template_sha256
+    ):
+        return False
+    try:
+        shutil.copy2(path, path.with_name(f"{path.name}.bak"))
+    except OSError as exc:
+        raise ConfigError(f"Failed to back up config file: {path}") from exc
+    if update_image:
+        images["vllm"] = new_image
+    data["config_version"] = __version__
+    compose["template_version"] = __version__
+    compose["template_sha256"] = template_sha256
+    _write_toml_atomic(path, data, error_type=ConfigError)
+    return True
 
 
 def load_secrets() -> Secrets:

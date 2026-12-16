@@ -7,7 +7,7 @@
 services:
   vllm:
     container_name: qwen-vllm
-    image: ${VLLM_IMAGE:-intel/llm-scaler-vllm:0.14.0-b8.3}
+    image: ${VLLM_IMAGE:-intel/llm-scaler-vllm:0.31.0-b1-experimental}
     ipc: host
     privileged: true
     cap_drop:
@@ -20,6 +20,7 @@ services:
     volumes:
       - ${LOCAL_MODELS_DIR:-/models}:/llm/models
       - ${LOCAL_LOGS_DIR:-/home/user/qwen-vllm-logs}:/llm/logs
+      - ${LOCAL_CHAT_TEMPLATES_DIR:-./chat_templates}:/llm/chat_templates:ro
     environment:
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
@@ -41,14 +42,12 @@ services:
         set -e
         mkdir -p /llm/logs
         exec > >(tee -a /llm/logs/init.log) 2>&1
-        source /opt/intel/oneapi/setvars.sh --force > /dev/null 2>&1
 
         export http_proxy="$${HTTP_PROXY:-}"
         export https_proxy="$${HTTPS_PROXY:-}"
         export no_proxy="$${NO_PROXY:-localhost,127.0.0.1}"
         export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
         export VLLM_WORKER_MULTIPROC_METHOD=spawn
-        export VLLM_OFFLOAD_WEIGHTS_BEFORE_QUANT=0
 
         if ! command -v vllm-router >/dev/null 2>&1; then
           echo "[vllm] installing vllm-router $$VLLM_ROUTER_VERSION"
@@ -91,9 +90,9 @@ services:
           exec vllm serve /llm/models/KaLM-Embedding--KaLM-embedding-multilingual-mini-instruct-v2.5 \
             --served-model-name KaLM-embedding-v2.5 \
             --runner pooling --convert embed \
-            --port 18104 --host 0.0.0.0 \
-            --gpu-memory-util 0.15 \
-            --trust-remote-code --disable-log-requests \
+            --port 18104 --host 127.0.0.1 \
+            --gpu-memory-util 0.05 \
+            --trust-remote-code \
             --api-key $${VLLM_API_KEY:?VLLM_API_KEY must be set} \
             --dtype float16 --enforce-eager \
             > >(tee -a /llm/logs/vllm-embed.log | sed 's/^/[vllm-embed] /') 2>&1
@@ -104,24 +103,34 @@ services:
         echo "[vllm] starting chat on :18103 (background)"
         (
           export ZE_AFFINITY_MASK=0,1,2,3
-          exec vllm serve /llm/models/Qwen--Qwen3-Coder-Next \
-            --served-model-name Qwen3-Coder-Next \
-            --port 18103 --host 0.0.0.0 \
+          # VLLM_PLE_CPU_OFFLOAD=1 keeps the per-layer-embedding (n-gram) table in
+          # pinned host RAM (~24 GiB per rank, ~95 GiB total) instead of GPU memory.
+          export VLLM_PLE_CPU_OFFLOAD=1
+          # Qwen sparse attention (QSA) needs fp16 activations for its native
+          # kernels, fp16/bf16 KV, a 512-token block (fp16 mamba state) and at
+          # most 4096 tokens per step.
+          exec vllm serve /llm/models/Intel--Qwen3.8-Flash-Next-W4A16-AutoRound \
+            --served-model-name Qwen3.8-Flash-Next \
+            --port 18103 --host 127.0.0.1 \
             --tensor-parallel-size 4 \
-            --quantization fp8 \
-            --gpu-memory-util 0.85 \
-            --max-num-batched-tokens 8192 \
+            --enable-expert-parallel \
+            --gpu-memory-utilization 0.88 \
+            --max-num-batched-tokens 4096 \
             --max-model-len 262144 \
-            --block-size 64 \
+            --max-num-seqs 4 \
             --dtype float16 \
+            --kv-cache-dtype auto \
+            --mamba-ssm-cache-dtype float16 \
+            --limit-mm-per-prompt '{"image": 0, "video": 0}' \
             --api-key $${VLLM_API_KEY:?VLLM_API_KEY must be set} \
-            --tool-call-parser qwen3_coder \
-            --default-chat-template-kwargs '{"enable_thinking": false}' \
-            --enforce-eager \
-            --trust-remote-code \
-            --disable-log-requests \
-            --enable-prefix-caching \
             --enable-auto-tool-choice \
+            --tool-call-parser qwen3_xml \
+            --reasoning-parser qwen3 \
+            --chat-template /llm/chat_templates/qwen38-merged-system.jinja \
+            --default-chat-template-kwargs '{"enable_thinking": false}' \
+            --generation-config vllm \
+            --override-generation-config '{"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0}' \
+            --trust-remote-code \
             > >(tee -a /llm/logs/vllm-chat.log | sed 's/^/[vllm-chat] /') 2>&1
         ) &
 
@@ -140,7 +149,7 @@ services:
           curl -fsS -X POST -H "Authorization: Bearer $$VLLM_API_KEY" \
             -H 'Content-Type: application/json' \
             "http://127.0.0.1:$$ROUTER_PORT/workers" \
-            -d '{"url":"http://127.0.0.1:18103","model_id":"Qwen3-Coder-Next"}' \
+            -d '{"url":"http://127.0.0.1:18103","model_id":"Qwen3.8-Flash-Next"}' \
             | sed 's/^/[init] /' || true
           echo
 
@@ -189,13 +198,13 @@ services:
               fi
             fi
 
-            echo "[watchdog] waiting for Qwen3-Coder-Next to appear in router /v1/models"
+            echo "[watchdog] waiting for Qwen3.8-Flash-Next to appear in router /v1/models"
             while true; do
               if curl -sf --max-time 10 \
                    -H "Authorization: Bearer $$VLLM_API_KEY" \
                    "http://127.0.0.1:$$ROUTER_PORT/v1/models" 2>/dev/null \
-                 | grep -q "Qwen3-Coder-Next"; then
-                echo "[watchdog] Qwen3-Coder-Next registered — starting canary loop (interval=$${interval}s, max_fails=$$max_fails, max_restarts=$$_wd_max_restarts)"
+                 | grep -q "Qwen3.8-Flash-Next"; then
+                echo "[watchdog] Qwen3.8-Flash-Next registered — starting canary loop (interval=$${interval}s, max_fails=$$max_fails, max_restarts=$$_wd_max_restarts)"
                 break
               fi
               sleep 10
@@ -207,7 +216,7 @@ services:
                     -H "Authorization: Bearer $$VLLM_API_KEY" \
                     -H 'Content-Type: application/json' \
                     "http://127.0.0.1:$$ROUTER_PORT/v1/chat/completions" \
-                    -d '{"model":"Qwen3-Coder-Next","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0}' \
+                    -d '{"model":"Qwen3.8-Flash-Next","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}' \
                     2>/dev/null); then
                 echo "[watchdog] canary curl failed — counting as failure" >&2
                 fails=$$((fails + 1))
@@ -219,7 +228,7 @@ services:
                 continue
               fi
               CONTENT=$$(printf '%s' "$$RESP" | \
-                python3 -c "import sys,json; d=json.load(sys.stdin); print(d['choices'][0]['message']['content'].strip())" \
+                python3 -c "import sys,json; d=json.load(sys.stdin); print((d['choices'][0]['message'].get('content') or '').strip())" \
                 2>/dev/null || true)
               if [ "$$CONTENT" = "$$expected" ]; then
                 fails=0
@@ -269,7 +278,7 @@ services:
         - |
           curl -sf -H "Authorization: Bearer $${VLLM_API_KEY:?VLLM_API_KEY must be set}" \
             "http://127.0.0.1:$${ROUTER_PORT:-8080}/v1/models" \
-            | grep -q Qwen3-Coder-Next \
+            | grep -q Qwen3.8-Flash-Next \
           && curl -sf -H "Authorization: Bearer $${VLLM_API_KEY:?VLLM_API_KEY must be set}" \
             "http://127.0.0.1:$${ROUTER_PORT:-8080}/v1/models" \
             | grep -q KaLM-embedding-v2.5 \
@@ -291,13 +300,13 @@ services:
               -H "Authorization: Bearer $${VLLM_API_KEY:?VLLM_API_KEY must be set}" \
               -H 'Content-Type: application/json' \
               "http://127.0.0.1:$${ROUTER_PORT:-8080}/v1/chat/completions" \
-              -d '{"model":"Qwen3-Coder-Next","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0}') || exit 1
+              -d '{"model":"Qwen3.8-Flash-Next","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}') || exit 1
             CONTENT=$$(printf '%s' "$$RESP" | \
-              python3 -c "import sys,json; d=json.load(sys.stdin); print(d['choices'][0]['message']['content'].strip())" 2>/dev/null) || exit 1
+              python3 -c "import sys,json; d=json.load(sys.stdin); print((d['choices'][0]['message'].get('content') or '').strip())" 2>/dev/null) || exit 1
             [ "$$CONTENT" = "$${SUPERCLAW_WATCHDOG_CANARY_EXPECTED:-Hello}" ]
           fi
       interval: 30s
       timeout: 20s
       retries: 120
-      start_period: 300s
+      start_period: 900s
     restart: unless-stopped

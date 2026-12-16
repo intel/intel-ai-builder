@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-import re
 import os
+import re
 import shutil
 import socket
+import stat
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from difflib import get_close_matches
 import tempfile
 from pathlib import Path
@@ -28,6 +30,7 @@ from superclaw_ctl.config import (
     get_config_dir,
     load_config,
     load_secrets,
+    migrate_config,
     save_config,
     save_secrets,
     secrets_exists,
@@ -48,7 +51,12 @@ from superclaw_ctl.display import (
     print_success,
     print_warning,
 )
-from superclaw_ctl.errors import SuperclawCtlError
+from superclaw_ctl.errors import ConfigError, SuperclawCtlError
+from superclaw_ctl.model_space import (
+    estimate_model_download as _estimate_model_download,
+    model_download_status as _model_download_status,
+    preflight_model_download as _preflight_model_download,
+)
 
 
 class SingleSuggestGroup(TyperGroup):
@@ -123,6 +131,7 @@ def _compose_env(
         "VLLM_IMAGE": config.images.vllm,
         "LOCAL_MODELS_DIR": str(Path(config.paths.models_dir).expanduser()),
         "LOCAL_LOGS_DIR": str(Path(config.paths.logs_dir).expanduser()),
+        "LOCAL_CHAT_TEMPLATES_DIR": str(_chat_templates_dir(config)),
         "HTTP_PROXY": "",
         "HTTPS_PROXY": "",
         "NO_PROXY": "",
@@ -311,40 +320,36 @@ def _validate_models_dir(models_dir: str) -> str | None:
     return _validate_writable_directory(Path(stripped).expanduser())
 
 
-def _model_download_status(entry, models_dir: Path) -> tuple[str, int]:
-    """Return (status, bytes_to_download) for a model.
+def _old_model_cleanup_blocker(config: Config, old_directories: list[Path]) -> str | None:
+    """Refuse cleanup when rendered Compose config or containers may use the old model."""
+    try:
+        secrets = load_secrets() if secrets_exists() else Secrets()
+        project = _get_compose_project(config, secrets)
+        rendered_config = project.render_config()
+    except SuperclawCtlError as exc:
+        return (
+            "The old model will be kept to avoid disrupting your deployment; "
+            f"its usage could not be verified ({exc.message})"
+        )
+    except (OSError, UnicodeError) as exc:
+        return (
+            "The old model will be kept to avoid disrupting your deployment; "
+            f"its usage could not be verified ({exc})"
+        )
 
-    status: 'present' | 'incomplete' | 'missing'
-    bytes_to_download:
-      - present  -> 0  (nothing to fetch)
-      - missing  -> size_bytes_approx  (full download expected)
-      - incomplete -> max(0, size_bytes_approx - actual_on_disk)
-        snapshot_download is incremental (SHA-checked per file), so only the
-        missing shards will actually be fetched, not the full model again.
+    for directory in old_directories:
+        if directory.name in rendered_config:
+            return f"Rendered Compose config still references {directory.name}"
 
-    NOTE: size_bytes_approx must be kept within ~15% of reality in
-    vllm_models.json to avoid false positives from the 85% threshold check.
-    """
-    from superclaw_ctl.download import snapshot_looks_complete
-    from superclaw_ctl.models import get_dir_size
-
-    approx = getattr(entry, "size_bytes_approx", 0)
-    local_dir = models_dir / entry.local_dir_name
-
-    if not local_dir.exists():
-        return "missing", approx
-
-    if not snapshot_looks_complete(local_dir):
-        return "incomplete", approx
-
-    # Size-based sanity check: if an expected size is recorded and the actual
-    # directory is less than 85% of it, assume the download is incomplete
-    if approx > 0:
-        actual = get_dir_size(local_dir)
-        if actual < approx * 0.85:
-            return "incomplete", max(0, approx - actual)
-
-    return "present", 0
+    try:
+        running_containers = project.ps()
+    except SuperclawCtlError as exc:
+        return f"Could not verify container state ({exc.message})"
+    except OSError as exc:
+        return f"Could not verify container state ({exc})"
+    if running_containers:
+        return "Containers are running; stop them with `superclaw-ctl down` before removing the old model"
+    return None
 
 
 def _image_is_present(adapter, image: str) -> bool:
@@ -387,7 +392,7 @@ def _expected_router_models() -> tuple[str, ...]:
 
     if expected:
         return tuple(dict.fromkeys(expected))
-    return ("Qwen3-Coder-Next", "KaLM-embedding-v2.5")
+    return ("Qwen3.8-Flash-Next", "KaLM-embedding-v2.5")
 
 
 @app.command()
@@ -633,9 +638,49 @@ def _extract_templates(config: Config) -> None:
     templates_pkg = importlib.resources.files("superclaw_ctl.templates")
     for template_name in ["docker-compose.vllm.yml"]:
         resource = templates_pkg.joinpath(template_name)
-        content = resource.read_text(encoding="utf-8")
-        (compose_dir / template_name).write_text(content, encoding="utf-8")
+        content = resource.read_bytes()
+        (compose_dir / template_name).write_bytes(content)
+        config.compose.template_version = __version__
+        config.compose.template_sha256 = hashlib.sha256(content).hexdigest()
+    _write_chat_templates(config)
     print_success(f"Compose templates written to {compose_dir}")
+
+
+# Chat templates mounted read-only into the container at /llm/chat_templates.
+# They are managed files: init/upgrade always overwrite them with the bundled copy.
+_CHAT_TEMPLATE_FILES = ["qwen38-merged-system.jinja"]
+
+
+def _chat_templates_dir(config: Config) -> Path:
+    return Path(config.paths.compose_dir).expanduser().resolve() / "chat_templates"
+
+
+def _write_bytes_atomic(target: Path, content: bytes, *, mode: int | None = None) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        temp_path.write_bytes(content)
+        if mode is not None and os.name != "nt":
+            os.chmod(temp_path, mode)
+        os.replace(temp_path, target)
+    finally:
+        if temp_path.exists():
+            temp_path.unlink(missing_ok=True)
+
+
+def _write_chat_templates(config: Config, *, only_missing: bool = False) -> None:
+    """Copy bundled chat templates to <compose_dir>/chat_templates."""
+    import importlib.resources
+
+    target_dir = _chat_templates_dir(config)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    templates_pkg = importlib.resources.files("superclaw_ctl.templates")
+    for name in _CHAT_TEMPLATE_FILES:
+        target = target_dir / name
+        if only_missing and target.exists():
+            continue
+        mode = stat.S_IMODE(target.stat().st_mode) if target.exists() and os.name != "nt" else None
+        _write_bytes_atomic(target, templates_pkg.joinpath(name).read_bytes(), mode=mode)
 
 
 # Log files written by the bundled compose template (docker-compose.vllm.yml)
@@ -662,7 +707,7 @@ def _touch_log_files(config: Config) -> None:
 @app.command()
 def up(
     router_port: Annotated[int, typer.Option(help="Router port exposed inside the vLLM container.")] = 8080,
-    timeout: Annotated[int, typer.Option(help="Startup/readiness timeout in seconds for CLI probes and in-container backend waits (default 1200).")] = 1200,
+    timeout: Annotated[int, typer.Option(help="Startup/readiness timeout in seconds for CLI probes and in-container backend waits (default 1800).")] = 1800,
     verbose: Verbose = False,
 ) -> None:
     """Start vLLM container (with vllm-router), then wait for health."""
@@ -674,6 +719,17 @@ def up(
         return
 
     proxy_bypass_warning = _warn_if_proxy_missing_local_no_proxy()
+
+    # The compose template bind-mounts <compose_dir>/chat_templates; restore any
+    # missing bundled file so Docker doesn't create an empty directory instead.
+    try:
+        _write_chat_templates(config, only_missing=True)
+    except OSError as exc:
+        print_error(
+            f"Failed to write bundled chat templates: {exc}",
+            hint=f"Check permissions on {_chat_templates_dir(config)}.",
+        )
+        raise typer.Exit(1)
 
     try:
         from superclaw_ctl.registry import load_registry
@@ -887,17 +943,61 @@ class _TemplateRefreshDecision:
     target_path: Path
     bundled_content: bytes
     # "no_op" (already current) | "create_new" (no file yet) |
-    # "safe_replace" (only a recognized legacy model path differs) |
+    # "safe_replace" (recognized bundled version or legacy model paths) |
     # "needs_force" (unrecognized/modified)
     action: str
+
+
+_V10_TEMPLATE_SHA256 = frozenset({
+    "15ac6a7056a22cf430a52cdd82180f6008fa1793e2e1c8b255518e6bea086b8a",
+    "117e9aa564d5ac2f92925d1ae2ffeb990f81fccbc541310fa6c2ecb7b203186d",
+    "3103bf80eb1aaade285bd1df0591a900ca004f3fdb7db5df8a1c77b12b1fed3d",
+})
+# Previous default images; `upgrade` moves these to the current default.
+_LEGACY_VLLM_IMAGES = (
+    "intel/llm-scaler-vllm:0.14.0-b8.3",
+    "intel/llm-scaler-vllm:0.26.0-b2",
+)
+_CURRENT_VLLM_IMAGE = Config().images.vllm
+
+
+def _release_version_tuple(version: str) -> tuple[int, int, int] | None:
+    parts = version.split(".")
+    if len(parts) != 3 or any(not part.isdecimal() for part in parts):
+        return None
+    return (int(parts[0]), int(parts[1]), int(parts[2]))
+
+
+def _reject_newer_install(config: Config) -> None:
+    current_version = _release_version_tuple(__version__)
+    if current_version is None:
+        raise ConfigError(f"Unsupported CLI release version: {__version__}")
+
+    recorded_versions = (
+        ("config", config.config_version),
+        ("Compose template", config.compose.template_version),
+    )
+    for label, version in recorded_versions:
+        if isinstance(version, int) or not version:
+            continue
+        installed_version = _release_version_tuple(version)
+        if installed_version is None:
+            raise ConfigError(
+                f"Cannot safely compare the recorded {label} version: {version}.",
+                hint="Run `superclaw-ctl upgrade` with a compatible release or review config.toml manually.",
+            )
+        if installed_version > current_version:
+            raise ConfigError(
+                f"This installation was last upgraded by newer superclaw-ctl {version}.",
+                hint=f"Use superclaw-ctl {version} or newer to upgrade this installation.",
+            )
 
 
 def _plan_template_refresh(config: Config, active_models: list) -> list[_TemplateRefreshDecision]:
     """Decide, for each bundled compose template, whether it's safe to auto-replace.
 
-    A modified file is "safe_replace" only if migrating its legacy model
-    paths (`_apply_known_legacy_path_migrations`) makes it byte-identical to
-    the bundled template. Any other difference requires `--force`.
+    Recognize shipped v1.0 snapshots or a template that matches the current
+    bundle after known legacy path, image, and flag migrations.
     """
     import importlib.resources
 
@@ -916,14 +1016,37 @@ def _plan_template_refresh(config: Config, active_models: list) -> list[_Templat
             decisions.append(_TemplateRefreshDecision(template_name, target_path, bundled_content, "no_op"))
             continue
 
+        if config.compose.template_sha256:
+            action = (
+                "safe_replace"
+                if hashlib.sha256(existing_content).hexdigest() == config.compose.template_sha256
+                else "needs_force"
+            )
+            decisions.append(_TemplateRefreshDecision(template_name, target_path, bundled_content, action))
+            continue
+
         try:
             existing_text = existing_content.decode("utf-8")
             bundled_text = bundled_content.decode("utf-8")
         except UnicodeDecodeError:
             action = "needs_force"
         else:
-            migrated_text = _apply_known_legacy_path_migrations(existing_text, active_models)
-            action = "safe_replace" if migrated_text == bundled_text else "needs_force"
+            migrated_paths = _apply_known_legacy_path_migrations(existing_text, active_models)
+            known_v10 = any(
+                hashlib.sha256(content).hexdigest() in _V10_TEMPLATE_SHA256
+                for content in (existing_content, migrated_paths.encode("utf-8"))
+            )
+            migrated_text = migrated_paths
+            for legacy_image in _LEGACY_VLLM_IMAGES:
+                migrated_text = migrated_text.replace(legacy_image, _CURRENT_VLLM_IMAGE)
+            migrated_text = migrated_text.replace(
+                "--trust-remote-code --disable-log-requests \\\n", "--trust-remote-code \\\n"
+            ).replace("            --disable-log-requests \\\n", "")
+            action = (
+                "safe_replace"
+                if known_v10 or migrated_text.replace("\r\n", "\n") == bundled_text.replace("\r\n", "\n")
+                else "needs_force"
+            )
         decisions.append(_TemplateRefreshDecision(template_name, target_path, bundled_content, action))
     return decisions
 
@@ -937,18 +1060,57 @@ def _write_template_atomic(decision: _TemplateRefreshDecision) -> None:
     if decision.action == "no_op":
         return
 
-    decision.target_path.parent.mkdir(parents=True, exist_ok=True)
     if decision.target_path.exists():
         backup_path = Path(str(decision.target_path) + ".bak")
         shutil.copy2(decision.target_path, backup_path)
 
-    temp_path = decision.target_path.parent / f".{decision.target_path.name}.{uuid.uuid4().hex}.tmp"
-    try:
-        temp_path.write_bytes(decision.bundled_content)
-        os.replace(temp_path, decision.target_path)
-    finally:
-        if temp_path.exists():
-            temp_path.unlink(missing_ok=True)
+    _write_bytes_atomic(decision.target_path, decision.bundled_content)
+
+
+def _snapshot_files(paths: list[Path]) -> dict[Path, tuple[bytes | None, int | None]]:
+    snapshots: dict[Path, tuple[bytes | None, int | None]] = {}
+    for path in dict.fromkeys(paths):
+        try:
+            file_stat = path.stat()
+        except FileNotFoundError:
+            snapshots[path] = (None, None)
+        else:
+            snapshots[path] = (path.read_bytes(), stat.S_IMODE(file_stat.st_mode))
+    return snapshots
+
+
+def _restore_files(
+    snapshots: dict[Path, tuple[bytes | None, int | None]],
+    backup_pairs: dict[Path, Path],
+) -> list[tuple[Path, OSError]]:
+    failures: list[tuple[Path, OSError]] = []
+
+    def restore(path: Path) -> None:
+        content, mode = snapshots[path]
+        if content is None:
+            path.unlink(missing_ok=True)
+        else:
+            _write_bytes_atomic(path, content, mode=mode)
+
+    backup_paths = set(backup_pairs.values())
+    failed_originals: set[Path] = set()
+    for path in snapshots:
+        if path in backup_paths:
+            continue
+        try:
+            restore(path)
+        except OSError as exc:
+            failures.append((path, exc))
+            failed_originals.add(path)
+
+    for original, backup in backup_pairs.items():
+        if original in failed_originals:
+            continue
+        try:
+            restore(backup)
+        except OSError as exc:
+            failures.append((backup, exc))
+    return failures
 
 
 _VLLM_SERVE_PATH_RE = re.compile(r"vllm serve\s+(\S+)")
@@ -1063,6 +1225,7 @@ def upgrade(
         bool,
         typer.Option("--force", help="Overwrite a compose file that doesn't match a known bundled version (i.e. was hand-modified)."),
     ] = False,
+    keep_image: Annotated[bool, typer.Option("--keep-image", help="Keep the saved vLLM image instead of upgrading the old default.")] = False,
     verbose: Verbose = False,
 ) -> None:
     """Migrate model directories and refresh bundled compose file(s) without rotating API keys.
@@ -1079,6 +1242,7 @@ def upgrade(
 
     try:
         config = load_config()
+        _reject_newer_install(config)
     except SuperclawCtlError as exc:
         _handle_error(exc)
         return
@@ -1152,6 +1316,43 @@ def upgrade(
         )
         raise typer.Exit(1)
 
+    model_dir_overrides = {
+        entry.id: legacy_path.name
+        for entry, legacy_path, _ in migration_plan.renames
+    }
+    estimate_entries = [
+        replace(entry, local_dir_name=model_dir_overrides.get(entry.id, entry.local_dir_name))
+        for entry in active_models
+    ]
+    model_bytes_to_download, unknown_size_models = _estimate_model_download(estimate_entries, models_path)
+    if model_bytes_to_download > 0:
+        from superclaw_ctl.checks import check_disk_space
+
+        try:
+            disk_check = check_disk_space(models_path, model_bytes_to_download)
+        except OSError as exc:
+            print_warning(
+                f"Could not determine whether there is enough space for model downloads: {exc}. "
+                "Upgrade will continue without downloading models; `superclaw-ctl models download` will check before writing."
+            )
+        else:
+            if disk_check.status == "fail":
+                print_warning(
+                    f"Model download preflight: {disk_check.message} "
+                    "Upgrade will continue without downloading models. "
+                    "`superclaw-ctl models download` will recheck and stop if space is still insufficient."
+                )
+            else:
+                console.print(
+                    f"[dim]Model download preflight: {disk_check.message} "
+                    "Download with `superclaw-ctl models download` after upgrading.[/dim]"
+                )
+    if unknown_size_models:
+        print_warning(
+            "Could not estimate download size for: "
+            f"{', '.join(unknown_size_models)}. Ensure enough free space before downloading."
+        )
+
     try:
         template_decisions = _plan_template_refresh(config, active_models)
     except OSError as exc:
@@ -1188,6 +1389,43 @@ def upgrade(
         )
         raise typer.Exit(1)
 
+    update_image = config.images.vllm in _LEGACY_VLLM_IMAGES and not keep_image
+    if update_image:
+        console.print(f"[dim]Will update saved image: {config.images.vllm} -> {_CURRENT_VLLM_IMAGE} (config.toml.bak kept).[/dim]")
+    for decision in template_decisions:
+        if decision.action != "no_op":
+            console.print(f"[dim]Will refresh {decision.target_path} ({decision.action}).[/dim]")
+
+    compose_paths = [
+        decision.target_path
+        for decision in template_decisions
+        if decision.action != "no_op"
+    ]
+    backup_pairs = {
+        compose_path: Path(f"{compose_path}.bak")
+        for compose_path in compose_paths
+    }
+    file_paths_to_snapshot = [
+        path
+        for compose_path, backup_path in backup_pairs.items()
+        for path in (compose_path, backup_path)
+    ]
+    file_paths_to_snapshot.extend(
+        _chat_templates_dir(config) / name for name in _CHAT_TEMPLATE_FILES
+    )
+    config_path = get_config_dir() / "config.toml"
+    config_backup_path = Path(f"{config_path}.bak")
+    backup_pairs[config_path] = config_backup_path
+    file_paths_to_snapshot.extend((config_path, config_backup_path))
+    try:
+        file_snapshots = _snapshot_files(file_paths_to_snapshot)
+    except OSError as exc:
+        print_error(
+            "Failed to inspect existing files before upgrade.",
+            hint=f"Check permissions on Compose, chat-template, and config files: {exc}",
+        )
+        raise typer.Exit(1)
+
     # ── Execute phase ───────────────────────────────────────────────────────
     succeeded, failed = _rename_model_dirs(migration_plan.renames)
     if failed:
@@ -1208,23 +1446,47 @@ def upgrade(
             )
         raise typer.Exit(1)
 
+    template_sha256 = hashlib.sha256(template_decisions[0].bundled_content).hexdigest()
     try:
         for decision in template_decisions:
             _write_template_atomic(decision)
-    except OSError as exc:
-        rollback_failed = _rollback_model_dir_renames(succeeded)
-        if rollback_failed:
-            for entry, legacy_path, canonical_path, rollback_exc in rollback_failed:
-                print_warning(f"{entry.name}: rollback failed, left as {canonical_path.name} ({rollback_exc}); rename manually to {legacy_path.name}.")
-            print_error(
-                f"Failed to refresh compose template: {exc}",
-                hint="Model directory rollback was incomplete; manually rename the directories listed above.",
+        _write_chat_templates(config)
+        migrate_config(
+            _LEGACY_VLLM_IMAGES,
+            _CURRENT_VLLM_IMAGE,
+            keep_image=keep_image,
+            template_sha256=template_sha256,
+        )
+    except (OSError, SuperclawCtlError, KeyboardInterrupt) as exc:
+        file_rollback_failed = _restore_files(file_snapshots, backup_pairs)
+        model_rollback_failed = _rollback_model_dir_renames(succeeded)
+        for path, rollback_exc in file_rollback_failed:
+            message = f"{path}: file rollback failed ({rollback_exc})."
+            backup_path = backup_pairs.get(path)
+            if backup_path is not None and backup_path.exists():
+                message = (
+                    f"{path}: file rollback failed ({rollback_exc}); "
+                    f"preserved recovery copy at {backup_path}."
+                )
+            print_warning(message)
+        for entry, legacy_path, canonical_path, rollback_exc in model_rollback_failed:
+            print_warning(
+                f"{entry.name}: rollback failed, left as {canonical_path.name} "
+                f"({rollback_exc}); rename manually to {legacy_path.name}."
             )
-        else:
-            print_error(
-                f"Failed to refresh compose template: {exc}",
-                hint="Model directory renames were rolled back; no changes were left partially applied.",
-            )
+        message = (
+            "Upgrade interrupted."
+            if isinstance(exc, KeyboardInterrupt)
+            else f"Upgrade failed during deployment update: {exc}"
+        )
+        hint = (
+            "Rollback was incomplete; inspect the warnings above and recover manually before retrying."
+            if file_rollback_failed or model_rollback_failed
+            else "The prior configuration and deployment files were restored, and model-directory renames were rolled back. Resolve the cause and retry."
+        )
+        print_error(message, hint=hint)
+        if isinstance(exc, KeyboardInterrupt):
+            raise
         raise typer.Exit(1)
 
     # ── Summary ──────────────────────────────────────────────────────────────
@@ -1242,7 +1504,19 @@ def upgrade(
         else:  # safe_replace, or needs_force overridden by --force
             print_success(f"{decision.target_path.name}: refreshed (previous version backed up to {decision.target_path.name}.bak).")
 
-    print_success("Upgrade complete. Run `superclaw-ctl up` to apply changes.")
+    models_to_download = [
+        entry
+        for entry in active_models
+        if _model_download_status(entry, models_path)[0] != "present"
+    ]
+    print_success("Upgrade complete.")
+    if models_to_download:
+        print_warning(
+            f"Download the active model(s) before starting: {', '.join(entry.name for entry in models_to_download)}."
+        )
+        console.print("[bold]Next:[/bold] run `superclaw-ctl models download`, then `superclaw-ctl up`.")
+    else:
+        print_success("All active models are present. Run `superclaw-ctl up` to apply changes.")
 
 
 # ─── down ───────────────────────────────────────────────────────────────────
@@ -1645,7 +1919,7 @@ def models_info(
 def models_download(
     model: Annotated[Optional[str], typer.Option("--model", help="Specific model id, name, repo, local dir name, or HuggingFace repo id (owner/name) to download/verify. Defaults to all active models.")] = None,
     verify: Annotated[bool, typer.Option("--verify", help="Verify integrity only (no download/repair).")] = False,
-    yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip download confirmation prompts for models missing locally.")] = False,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip download prompts; does not authorize deleting old model files.")] = False,
     verbose: Verbose = False,
 ) -> None:
     """Download/sync active models, or verify model integrity with --verify."""
@@ -1668,6 +1942,13 @@ def models_download(
         if any(check.status == "fail" for check in checks):
             raise typer.Exit(1)
         return
+
+    _preflight_model_download(
+        selected_models,
+        models_path,
+        yes=yes,
+        cleanup_blocker=lambda old_directories: _old_model_cleanup_blocker(config, old_directories),
+    )
 
     models_path.mkdir(parents=True, exist_ok=True)
     failed = False
