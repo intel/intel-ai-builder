@@ -1,57 +1,61 @@
-# Migration guide: superclaw-ctl 1.2.0
+# Migration guide: superclaw-ctl 2.0.0
 
 This guide covers upgrading an existing `superclaw-ctl` installation to
-version 1.2.0. For a new installation, follow the setup steps in
-[USER-GUIDE.md](USER-GUIDE.md).
+version 2.0.0, released with SuperClaw v2.0. For a new installation, follow
+the setup steps in [USER-GUIDE.md](USER-GUIDE.md).
 
-## What changes in 1.2.0
+## What changes in 2.0.0
 
-Model directories now use owner-scoped names derived from their Hugging Face
-repository IDs. The bundled compose template uses the new names as well.
+- The edge server now serves **Qwen3.8-Flash-Next** instead of
+  Qwen3-Coder-Next. The new model is about 181 GB; allow about 185 GB of free
+  disk space.
+- Prebuilt binaries are no longer published; build `superclaw-ctl` from the
+  source code.
 
-| Model | Legacy directory | Canonical directory |
-|---|---|---|
-| Qwen3-Coder-Next | `Qwen3-Coder-Next` | `Qwen--Qwen3-Coder-Next` |
-| KaLM embedding v2.5 | `KaLM-embedding-v2.5` | `KaLM-Embedding--KaLM-embedding-multilingual-mini-instruct-v2.5` |
-
-The migration is designed to preserve the existing configuration and API key.
+The upgrade keeps the existing configuration and API key, so the Client App
+keeps the same URL and connection key.
 
 ## Recommended upgrade
 
-Install the 1.2.0 binary first, then run the following commands on the
-model-serving workstation:
+Run the following commands on the model-serving workstation.
 
-```bash
-superclaw-ctl version
+1. Stop the serving stack with your current `superclaw-ctl`:
 
-# Run this if the serving stack is currently running.
-superclaw-ctl down
+   ```bash
+   superclaw-ctl down
+   ```
 
-superclaw-ctl upgrade
-superclaw-ctl up
-superclaw-ctl status
-```
+2. Build and install `superclaw-ctl` 2.0.0 from the source code:
 
-`upgrade`:
+   ```bash
+   git clone --branch dev https://github.com/intel/intel-ai-builder.git
+   cd intel-ai-builder/superclaw/superclaw-ctl
+   bash packaging/build.sh
+   sudo install -m 0755 dist/superclaw-ctl /usr/local/bin/superclaw-ctl
+   superclaw-ctl version
+   ```
 
-- Renames recognized legacy model directories to their canonical names.
-- Refreshes the bundled `docker-compose.vllm.yml` in the configured compose
-  directory.
-- Keeps the existing API key and does not write `secrets.toml`.
-- Is safe to run again when the installation is already current.
+   If `uv` is not installed yet, see
+   [Install `superclaw-ctl`](USER-GUIDE.md#install-superclaw-ctl).
 
-After the upgrade, optionally verify the active model files:
+3. Upgrade, download the new model, and start the server:
 
-```bash
-superclaw-ctl doctor
-superclaw-ctl models download --model Qwen/Qwen3-Coder-Next --verify
-```
+   ```bash
+   superclaw-ctl upgrade
+   superclaw-ctl models download
+   superclaw-ctl up
+   superclaw-ctl status
+   ```
 
-Use canonical directory names with commands that take a local directory name:
+`upgrade` refreshes the compose file, chat template, and vLLM image, renames
+any legacy model directories, and keeps the existing API key. It is safe to
+run again.
 
-```bash
-superclaw-ctl models info Qwen--Qwen3-Coder-Next
-```
+If there is not enough disk space, `models download` offers to delete the old
+Qwen3-Coder-Next model after you confirm.
+
+The first start of the new model can take a long time. Follow progress with
+`superclaw-ctl logs -f`.
 
 ## Important: do not re-run `init`
 
@@ -82,7 +86,17 @@ in `config.compose.extra_files` are not rewritten automatically.
 If an extra compose file contains a legacy model path, update it manually to
 the canonical directory name before starting the stack.
 
-## Manual layout migration
+## Model directory names (from releases before 1.2.0)
+
+Since 1.2.0, model directories use owner-scoped names derived from their
+Hugging Face repository IDs. `upgrade` renames these for you:
+
+| Model | Legacy directory | Canonical directory |
+|---|---|---|
+| Qwen3-Coder-Next | `Qwen3-Coder-Next` | `Qwen--Qwen3-Coder-Next` |
+| KaLM embedding v2.5 | `KaLM-embedding-v2.5` | `KaLM-Embedding--KaLM-embedding-multilingual-mini-instruct-v2.5` |
+
+### Manual layout migration
 
 Use this only when you need to inspect or control the directory migration
 separately from the compose refresh:
@@ -96,7 +110,7 @@ superclaw-ctl models migrate-layout --apply
 
 # Apply a single model migration.
 superclaw-ctl models migrate-layout \
-  --model Qwen/Qwen3-Coder-Next --apply
+  --model KaLM-Embedding/KaLM-embedding-multilingual-mini-instruct-v2.5 --apply
 ```
 
 If both a legacy and canonical directory exist, the command stops rather than

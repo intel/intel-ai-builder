@@ -4,6 +4,8 @@
 
 This guide shows how to set up the SuperClaw inference edge server on the model-serving workstation.
 
+> **SuperClaw v2.0 is released** with `superclaw-ctl` 2.0.0, which serves the new Qwen3.8-Flash-Next model. To upgrade an existing edge server, see the [Migration Guide](./MIGRATION.md).
+
 Run these commands on the linux workstation, not on the AI PC. The workstation runs the local vLLM model-serving stack, and the SuperClaw Client App connects to it by using two values:
 
 - **Server URL** from `superclaw-ctl up`
@@ -27,6 +29,7 @@ Make sure the model-serving workstation has:
 | Ubuntu Linux x86_64 | Must run on the server host |
 | Docker Engine with Compose plugin | `docker compose` must work |
 | Intel dGPU | Requires 4× Intel® Arc B70 Pro |
+| Disk space | About 185 GB free for the models |
 | Internet access | Required on first setup to pull images and download models |
 
 If the server uses a proxy, configure `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` before setup. Include `localhost` and `127.0.0.1` in `NO_PROXY`. If Docker also needs the proxy to pull images, configure Docker proxy settings by following the [Docker proxy documentation](https://docs.docker.com/engine/daemon/proxy/).
@@ -35,15 +38,26 @@ If the server uses a proxy, configure `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY
 
 ## Install `superclaw-ctl`
 
-Download the [superclaw-ctl](./binary_build/superclaw-ctl-v1.2.0-linux-x86-64.tar.gz) binary on the model-serving workstation, then install it:
+Prebuilt binaries are no longer published. Build `superclaw-ctl` from the [source code](https://github.com/intel/intel-ai-builder/tree/dev/superclaw/superclaw-ctl) on the model-serving workstation.
+
+Install the build tools ([`uv`](https://docs.astral.sh/uv/) and `binutils`):
 
 ```bash
-tar -xzf superclaw-ctl-v1.2.0-linux-x86-64.tar.gz
-chmod +x superclaw-ctl
-sudo mv superclaw-ctl /usr/local/bin/
+sudo apt install -y git curl binutils
+curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Verify the command works:
+Get the source code, build the binary, and install it:
+
+```bash
+git clone --branch dev https://github.com/intel/intel-ai-builder.git
+cd intel-ai-builder/superclaw/superclaw-ctl
+bash packaging/build.sh
+sudo install -m 0755 dist/superclaw-ctl /usr/local/bin/superclaw-ctl
+```
+
+Verify the command works (`version` should show 2.0.0):
 
 ```bash
 superclaw-ctl --help
@@ -179,9 +193,9 @@ superclaw-ctl models download --verify
 
 ```bash
 superclaw-ctl models list
-superclaw-ctl models info Qwen--Qwen3-Coder-Next
+superclaw-ctl models info Intel--Qwen3.8-Flash-Next-W4A16-AutoRound
 superclaw-ctl models download
-superclaw-ctl models download --model qwen3-coder-next
+superclaw-ctl models download --model qwen3.8-flash-next
 superclaw-ctl models download --verify
 ```
 
