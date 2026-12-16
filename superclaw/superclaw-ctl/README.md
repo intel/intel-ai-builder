@@ -77,7 +77,7 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 # Chat completion via model service
 curl -s -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"model":"Qwen3-Coder-Next","messages":[{"role":"user","content":"Say hi in one short sentence."}]}' \
+  -d '{"model":"Qwen3.8-Flash-Next","messages":[{"role":"user","content":"Say hi in one short sentence."}]}' \
   http://127.0.0.1:$ROUTER_PORT/v1/chat/completions | jq .
 
 # Embeddings via model service (proxied to :18104)

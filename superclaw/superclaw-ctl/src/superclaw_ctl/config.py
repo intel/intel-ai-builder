@@ -16,7 +16,7 @@ from superclaw_ctl.errors import ConfigError, SecretsError
 
 _CONFIG_FILE_NAME = "config.toml"
 _SECRETS_FILE_NAME = "secrets.toml"
-_REJECTED_TOKENS = frozenset({"", "password", "secret", "password", "secret", "admin", "test"})
+_REJECTED_TOKENS = frozenset({"", "password", "secret", "admin", "test"})
 # Escape hatch: set this env var truthy to allow known demo/weak tokens
 # An empty key is always rejected regardless, since it cannot authenticate anything.
 _ALLOW_DEMO_KEY_ENV = "SUPERCLAW_ALLOW_DEMO_KEY"
