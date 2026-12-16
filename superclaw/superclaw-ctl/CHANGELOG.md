@@ -2,6 +2,23 @@
 
 All notable changes to `superclaw-ctl` are documented here.
 
+## [2.0.0] - 2026-12-16
+
+Released with SuperClaw v2.0.
+
+### Changed
+
+- Prebuilt binaries are no longer published. Build `superclaw-ctl` from the
+  [source code](https://github.com/intel/intel-ai-builder/tree/dev/superclaw/superclaw-ctl);
+  see [USER-GUIDE.md](USER-GUIDE.md#install-superclaw-ctl).
+- The default chat model is now Qwen3.8-Flash-Next (about 181 GB download),
+  replacing Qwen3-Coder-Next.
+- The default vLLM image is now `intel/llm-scaler-vllm:0.31.0-b1-experimental`.
+- `superclaw-ctl upgrade` also updates the vLLM image and chat template, and
+  checks disk space for the new model.
+
+For upgrade steps, see [MIGRATION.md](MIGRATION.md).
+
 ## [1.2.0] - 2026-08-10
 
 ### Added
